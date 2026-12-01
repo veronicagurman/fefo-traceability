@@ -161,7 +161,7 @@ struct ShipmentView: View {
                                 Text("Годен до: \(item.expiresAt.formatted(date: .abbreviated, time: .omitted))")
                                     .font(.subheadline)
 
-                                Text("Ячейка: \(item.storageLocationID.uuidString)")
+                                Text("Ячейка: \(api.locations.first(where: { $0.id == item.storageLocationID })?.code ?? "Неизвестная ячейка")")
                                     .font(.caption)
                                     .foregroundStyle(.secondary)
 

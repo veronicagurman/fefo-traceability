@@ -211,7 +211,7 @@ struct AnalyticsExtrasView: View {
 
     private var movementTable: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Text("История перемещений")
+            Text("История складских операций")
                 .font(.headline)
 
             if api.movements.isEmpty {
@@ -220,13 +220,17 @@ struct AnalyticsExtrasView: View {
             } else {
                 ForEach(viewModel.recentMovements) { movement in
                     VStack(alignment: .leading, spacing: 5) {
+                        let batchNumber = api.fefo?.items.first(where: {
+                            $0.batchID == movement.batchID
+                        })?.batchNumber ?? movement.batchID.uuidString
+
                         HStack {
                             Text("\(movement.quantity) шт.")
                                 .font(.headline)
 
                             Spacer()
 
-                            Text(movement.operationType)
+                            Text(operationTitle(movement.operationType))
                                 .font(.caption)
                                 .padding(.horizontal, 8)
                                 .padding(.vertical, 4)
@@ -234,7 +238,7 @@ struct AnalyticsExtrasView: View {
                                 .clipShape(Capsule())
                         }
 
-                        Text("Партия: \(movement.batchID.uuidString)")
+                        Text("Партия: \(batchNumber)")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                             .textSelection(.enabled)
@@ -244,11 +248,22 @@ struct AnalyticsExtrasView: View {
                             .foregroundStyle(.secondary)
                             .textSelection(.enabled)
 
-                        Text(
-                            "\(viewModel.locationName(movement.fromLocationID)) → "
-                                + "\(viewModel.locationName(movement.toLocationID))"
-                        )
-                        .font(.subheadline)
+                        if movement.operationType == "write_off" {
+                            Text("Списано из: \(viewModel.locationName(movement.fromLocationID))")
+                                .font(.subheadline)
+                        } else {
+                            Text(
+                                "\(viewModel.locationName(movement.fromLocationID)) → "
+                                    + "\(viewModel.locationName(movement.toLocationID))"
+                            )
+                            .font(.subheadline)
+                        }
+
+                        if let reason = movement.reason {
+                            Text("Причина: \(reason)")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
 
                         Text(
                             movement.createdAt.formatted(
@@ -360,6 +375,19 @@ struct AnalyticsExtrasView: View {
         .padding(16)
         .background(.background)
         .clipShape(RoundedRectangle(cornerRadius: 14))
+    }
+
+    private func operationTitle(_ operationType: String) -> String {
+        switch operationType {
+        case "move":
+            return "Перемещение"
+        case "shipment":
+            return "Отгрузка"
+        case "write_off":
+            return "Списание"
+        default:
+            return operationType
+        }
     }
 
     private func expiryColor(_ item: FEFOItem) -> Color {

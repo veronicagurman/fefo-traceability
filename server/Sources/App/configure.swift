@@ -40,6 +40,7 @@ func configure(_ app: Application) throws {
     app.migrations.add(CreateBatchPlacement())
     app.migrations.add(CreateStockMovement())
     app.migrations.add(AddUserToStockMovement())
+    app.migrations.add(AddReasonToStockMovement())
 
     try routes(app)
 }

@@ -275,4 +275,92 @@ struct StockMovementService {
             return records
         }
     }
+
+    func createWriteOff(
+        batchID: UUID,
+        storageLocationID: UUID,
+        quantity: Int,
+        reason: String,
+        userID: UUID,
+        on db: Database
+    ) async throws -> StockMovement {
+        guard quantity > 0 else {
+            throw Abort(.badRequest, reason: "Quantity must be greater than zero")
+        }
+
+        let normalizedReason = reason.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !normalizedReason.isEmpty else {
+            throw Abort(.badRequest, reason: "Write-off reason is required")
+        }
+
+        guard normalizedReason.count <= 500 else {
+            throw Abort(.badRequest, reason: "Write-off reason is too long")
+        }
+
+        return try await db.transaction { database in
+            guard let sql = database as? any SQLDatabase else {
+                throw Abort(.internalServerError, reason: "SQL database is required")
+            }
+
+            _ = try await sql.raw("""
+                SELECT id FROM batches
+                WHERE id = \(bind: batchID)
+                FOR UPDATE
+                """).all()
+
+            guard let batch = try await Batch.find(batchID, on: database) else {
+                throw Abort(.notFound, reason: "Batch not found")
+            }
+
+            guard try await StorageLocation.find(storageLocationID, on: database) != nil else {
+                throw Abort(.notFound, reason: "Storage location not found")
+            }
+
+            guard let placement = try await BatchPlacement.query(on: database)
+                .filter(\.$batch.$id == batchID)
+                .filter(\.$storageLocation.$id == storageLocationID)
+                .first()
+            else {
+                throw Abort(.conflict, reason: "Batch is not placed in this location")
+            }
+
+            guard placement.quantity >= quantity else {
+                throw Abort(
+                    .conflict,
+                    reason: "Not enough quantity in location. Available: \(placement.quantity)"
+                )
+            }
+
+            guard batch.remainingQuantity >= quantity else {
+                throw Abort(
+                    .conflict,
+                    reason: "Not enough remaining quantity in batch. Available: \(batch.remainingQuantity)"
+                )
+            }
+
+            placement.quantity -= quantity
+            if placement.quantity == 0 {
+                try await placement.delete(on: database)
+            } else {
+                try await placement.save(on: database)
+            }
+
+            batch.remainingQuantity -= quantity
+            try await batch.save(on: database)
+
+            let record = StockMovement(
+                batchID: batchID,
+                userID: userID,
+                fromLocationID: storageLocationID,
+                toLocationID: nil,
+                quantity: quantity,
+                operationType: "write_off",
+                reason: normalizedReason
+            )
+
+            try await record.save(on: database)
+            return record
+        }
+    }
+
 }

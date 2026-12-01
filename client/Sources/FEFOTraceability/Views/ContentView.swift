@@ -103,7 +103,7 @@ struct ContentView: View {
             .padding()
 
             Picker("Раздел", selection: $viewModel.selectedTab) {
-                Text("Аналитическая панель").tag(0)
+                Text("Аналитика").tag(0)
                 Text("Приоритет FEFO").tag(1)
 
                 if api.userRole != "sales_manager" {
@@ -113,7 +113,7 @@ struct ContentView: View {
                 Text("Бизнес-аналитика").tag(3)
 
                 if api.userRole != "sales_manager" {
-                    Text("Отгрузка").tag(4)
+                    Text("Складские операции").tag(4)
                 }
             }
             .pickerStyle(.segmented)
@@ -142,7 +142,7 @@ struct ContentView: View {
                     } else if viewModel.selectedTab == 3 {
                         BusinessAnalyticsView(repository: repository)
                     } else {
-                        ShipmentView()
+                        WarehouseOperationsView()
                     }
                 }
             }
@@ -452,7 +452,7 @@ struct ContentView: View {
                     .font(.caption)
                     .foregroundStyle(.secondary)
 
-                Text("Место: \(item.storageLocationID.uuidString)")
+                Text("Место: \(api.locations.first(where: { $0.id == item.storageLocationID })?.code ?? "Неизвестная ячейка")")
                     .font(.caption2)
                     .foregroundStyle(.secondary)
 

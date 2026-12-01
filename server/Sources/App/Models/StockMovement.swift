@@ -25,6 +25,9 @@ final class StockMovement: Model, Content, @unchecked Sendable {
     @Field(key: "operation_type")
     var operationType: String
 
+    @OptionalField(key: "reason")
+    var reason: String?
+
     @Field(key: "created_at")
     var createdAt: Date
 
@@ -38,6 +41,7 @@ final class StockMovement: Model, Content, @unchecked Sendable {
         toLocationID: UUID? = nil,
         quantity: Int,
         operationType: String,
+        reason: String? = nil,
         createdAt: Date = Date()
     ) {
         self.id = id
@@ -47,6 +51,7 @@ final class StockMovement: Model, Content, @unchecked Sendable {
         self.$toLocation.id = toLocationID
         self.quantity = quantity
         self.operationType = operationType
+        self.reason = reason
         self.createdAt = createdAt
     }
 }

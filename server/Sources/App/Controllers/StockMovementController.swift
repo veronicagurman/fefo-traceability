@@ -12,6 +12,13 @@ struct CreateShipmentRequest: Content {
     let quantity: Int
 }
 
+struct CreateStockWriteOffRequest: Content {
+    let batchID: UUID
+    let storageLocationID: UUID
+    let quantity: Int
+    let reason: String
+}
+
 struct StockMovementResponse: Content {
     let id: UUID
     let batchID: UUID
@@ -21,6 +28,7 @@ struct StockMovementResponse: Content {
     let toLocationID: UUID?
     let quantity: Int
     let operationType: String
+    let reason: String?
     let createdAt: Date
 
     init(movement: StockMovement, userEmail: String? = nil) throws {
@@ -36,6 +44,7 @@ struct StockMovementResponse: Content {
         self.toLocationID = movement.$toLocation.id
         self.quantity = movement.quantity
         self.operationType = movement.operationType
+        self.reason = movement.reason
         self.createdAt = movement.createdAt
     }
 }
@@ -106,4 +115,30 @@ struct StockMovementController {
 
         return try await response.encodeResponse(status: .created, for: req)
     }
+
+    func createWriteOff(req: Request) async throws -> Response {
+        let input = try req.content.decode(CreateStockWriteOffRequest.self)
+
+        guard let currentUser = req.auth.get(AppUser.self),
+              let currentUserID = currentUser.id else {
+            throw Abort(.unauthorized, reason: "Authentication required")
+        }
+
+        let movement = try await service.createWriteOff(
+            batchID: input.batchID,
+            storageLocationID: input.storageLocationID,
+            quantity: input.quantity,
+            reason: input.reason,
+            userID: currentUserID,
+            on: req.db
+        )
+
+        let response = try StockMovementResponse(
+            movement: movement,
+            userEmail: currentUser.email
+        )
+
+        return try await response.encodeResponse(status: .created, for: req)
+    }
+
 }

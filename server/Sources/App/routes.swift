@@ -15,10 +15,14 @@ func routes(_ app: Application) throws {
 
     let auth = AuthController()
 
-    app.post("api", "auth", "register", use: auth.register)
     app.post("api", "auth", "login", use: auth.login)
 
     let authenticated = app.grouped(BearerTokenMiddleware())
+
+    let administrators = authenticated.grouped(
+        RoleMiddleware(allowedRoles: [AppUserRole.admin.rawValue])
+    )
+    administrators.post("api", "auth", "register", use: auth.register)
 
     authenticated.get("api", "auth", "me", use: auth.me)
     authenticated.post("api", "auth", "logout", use: auth.logout)
@@ -158,6 +162,11 @@ func routes(_ app: Application) throws {
     movementWriters.post(
         "api", "shipments",
         use: movements.createShipment
+    )
+
+    movementWriters.post(
+        "api", "stock-write-offs",
+        use: movements.createWriteOff
     )
     
 
