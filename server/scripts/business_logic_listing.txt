@@ -1,0 +1,1411 @@
+ЛИСТИНГ ИСХОДНОГО КОДА БИЗНЕС-ЛОГИКИ
+Проект: FEFO Traceability
+Дата формирования: 01.12.2026
+
+==================================================
+ФАЙЛ: server/Sources/App/Services/AnalyticsService.swift
+==================================================
+import Fluent
+import Vapor
+
+struct AnalyticsService {
+    func calculate(on db: Database) async throws -> AnalyticsResponse {
+        let products = try await Product.query(on: db).all()
+        let batches = try await Batch.query(on: db).all()
+
+        let placements = try await BatchPlacement.query(on: db)
+            .filter(\.$quantity > 0)
+            .all()
+
+        let movements = try await StockMovement.query(on: db).all()
+
+        let batchesByID = Dictionary(
+            uniqueKeysWithValues: batches.compactMap { batch in
+                batch.id.map { ($0, batch) }
+            }
+        )
+
+        let now = Date()
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = .autoupdatingCurrent
+        let today = calendar.startOfDay(for: now)
+
+        var expired = 0
+        var expiring = 0
+
+        for placement in placements {
+            guard let batch = batchesByID[placement.$batch.id] else {
+                continue
+            }
+
+            let expirationDay = calendar.startOfDay(for: batch.expiresAt)
+            let daysUntilExpiration = calendar.dateComponents(
+                [.day],
+                from: today,
+                to: expirationDay
+            ).day ?? 0
+
+            if expirationDay < today {
+                expired += 1
+            } else if daysUntilExpiration >= 0 && daysUntilExpiration <= 7 {
+                expiring += 1
+            }
+        }
+
+        return AnalyticsResponse(
+            generatedAt: now,
+            totalProducts: products.count,
+            totalBatches: batches.count,
+            totalQuantity: placements.reduce(0) { $0 + $1.quantity },
+            expiredPositions: expired,
+            expiringWithinSevenDays: expiring,
+            activeLocations: Set(placements.map { $0.$storageLocation.id }).count,
+            recentMovements: movements.count
+        )
+    }
+}
+
+==================================================
+ФАЙЛ: server/Sources/App/Services/AuthService.swift
+==================================================
+import CryptoKit
+import Fluent
+import Foundation
+import Vapor
+
+struct AuthService {
+    func register(email rawEmail: String, password: String, on db: Database) async throws -> AuthResponse {
+        let email = rawEmail
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+
+        guard email.count <= 254,
+              email.split(separator: "@").count == 2,
+              email.contains(".") else {
+            throw Abort(.badRequest, reason: "Invalid email address")
+        }
+
+        guard password.count >= 12 else {
+            throw Abort(.badRequest, reason: "Password must contain at least 12 characters")
+        }
+
+        let existingUser = try await AppUser.query(on: db)
+            .filter(\.$email == email)
+            .first()
+
+        guard existingUser == nil else {
+            throw Abort(.conflict, reason: "Email is already registered")
+        }
+
+        let user = AppUser(
+            email: email,
+            passwordHash: try Bcrypt.hash(password),
+            role: AppUserRole.warehouseWorker.rawValue
+        )
+
+        try await user.save(on: db)
+        return try await createSession(for: user, on: db)
+    }
+
+    func login(email rawEmail: String, password: String, on db: Database) async throws -> AuthResponse {
+        let email = rawEmail
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+
+        guard let user = try await AppUser.query(on: db)
+            .filter(\.$email == email)
+            .first(),
+              try Bcrypt.verify(password, created: user.passwordHash) else {
+            throw Abort(.unauthorized, reason: "Invalid email or password")
+        }
+
+        return try await createSession(for: user, on: db)
+    }
+
+    func logout(token: String, on db: Database) async throws {
+        let tokenHash = Self.hashToken(token)
+
+        if let storedToken = try await AuthToken.query(on: db)
+            .filter(\.$tokenHash == tokenHash)
+            .first() {
+            try await storedToken.delete(on: db)
+        }
+    }
+
+    func authenticate(token: String, on db: Database) async throws -> AppUser {
+        let tokenHash = Self.hashToken(token)
+
+        guard let storedToken = try await AuthToken.query(on: db)
+            .filter(\.$tokenHash == tokenHash)
+            .first(),
+              storedToken.expiresAt > Date() else {
+            throw Abort(.unauthorized, reason: "Invalid or expired token")
+        }
+
+        guard let user = try await AppUser.find(storedToken.$user.id, on: db) else {
+            throw Abort(.unauthorized, reason: "User not found")
+        }
+
+        return user
+    }
+
+    private func createSession(for user: AppUser, on db: Database) async throws -> AuthResponse {
+        guard let userID = user.id else {
+            throw Abort(.internalServerError, reason: "User ID is missing")
+        }
+
+        let rawToken = UUID().uuidString + UUID().uuidString
+        let expiresAt = Date().addingTimeInterval(24 * 60 * 60)
+
+        let storedToken = AuthToken(
+            userID: userID,
+            tokenHash: Self.hashToken(rawToken),
+            expiresAt: expiresAt
+        )
+
+        try await storedToken.save(on: db)
+
+        return AuthResponse(
+            token: rawToken,
+            expiresAt: expiresAt,
+            user: try UserSummary(user: user)
+        )
+    }
+
+    static func hashToken(_ token: String) -> String {
+        SHA256.hash(data: Data(token.utf8))
+            .map { String(format: "%02x", $0) }
+            .joined()
+    }
+}
+
+==================================================
+ФАЙЛ: server/Sources/App/Services/BatchPlacementService.swift
+==================================================
+import Fluent
+import Vapor
+import SQLKit
+
+struct BatchPlacementService {
+    func all(on db: Database) async throws -> [BatchPlacement] {
+        try await BatchPlacement.query(on: db)
+            .sort(\.$createdAt, .descending)
+            .all()
+    }
+
+    func create(
+        batchID: UUID,
+        storageLocationID: UUID,
+        quantity: Int,
+        on db: Database
+    ) async throws -> BatchPlacement {
+        guard quantity > 0 else {
+            throw Abort(.badRequest, reason: "Quantity must be greater than zero")
+        }
+
+        return try await db.transaction { transaction in
+            guard let sql = transaction as? any SQLDatabase else {
+                throw Abort(
+                    .internalServerError,
+                    reason: "SQL database is required"
+                )
+            }
+
+            _ = try await sql.raw("""
+                SELECT id
+                FROM batches
+                WHERE id = \(bind: batchID)
+                FOR UPDATE
+                """).all()
+
+            guard let batch = try await Batch.find(batchID, on: transaction) else {
+                throw Abort(.notFound, reason: "Batch not found")
+            }
+
+            guard try await StorageLocation.find(
+                storageLocationID,
+                on: transaction
+            ) != nil else {
+                throw Abort(.notFound, reason: "Storage location not found")
+            }
+
+            let existingPlacements = try await BatchPlacement.query(on: transaction)
+                .filter(\.$batch.$id == batchID)
+                .all()
+
+            let alreadyPlaced = existingPlacements.reduce(0) {
+                $0 + $1.quantity
+            }
+
+            let availableQuantity = batch.remainingQuantity - alreadyPlaced
+
+            guard quantity <= max(0, availableQuantity) else {
+                throw Abort(
+                    .conflict,
+                    reason: "Not enough unplaced quantity. Available: \(max(0, availableQuantity))"
+                )
+            }
+
+            let duplicate = try await BatchPlacement.query(on: transaction)
+                .filter(\.$batch.$id == batchID)
+                .filter(\.$storageLocation.$id == storageLocationID)
+                .first()
+
+            guard duplicate == nil else {
+                throw Abort(
+                    .conflict,
+                    reason: "This batch is already placed in this storage location"
+                )
+            }
+
+            let placement = BatchPlacement(
+                batchID: batchID,
+                storageLocationID: storageLocationID,
+                quantity: quantity
+            )
+
+            try await placement.save(on: transaction)
+            return placement
+        }
+    }
+}
+
+==================================================
+ФАЙЛ: server/Sources/App/Services/BatchService.swift
+==================================================
+import Fluent
+import Vapor
+
+struct BatchService {
+    func all(on db: Database) async throws -> [Batch] {
+        try await Batch.query(on: db)
+            .sort(\.$expiresAt)
+            .all()
+    }
+
+    func create(
+        productID: UUID,
+        batchNumber: String,
+        quantity: Int,
+        receivedAt: Date,
+        expiresAt: Date,
+        on db: Database
+    ) async throws -> Batch {
+        guard quantity > 0 else {
+            throw Abort(.badRequest, reason: "Quantity must be greater than zero")
+        }
+
+        guard expiresAt > receivedAt else {
+            throw Abort(.badRequest, reason: "Expiration must be after receipt")
+        }
+
+        guard try await Product.find(productID, on: db) != nil else {
+            throw Abort(.notFound, reason: "Product not found")
+        }
+
+        let batch = Batch(
+            productID: productID,
+            batchNumber: batchNumber,
+            quantity: quantity,
+            receivedAt: receivedAt,
+            expiresAt: expiresAt
+        )
+
+        try await batch.save(on: db)
+        return batch
+    }
+}
+
+==================================================
+ФАЙЛ: server/Sources/App/Services/BusinessAnalyticsService.swift
+==================================================
+import Fluent
+import Vapor
+
+struct BusinessAnalyticsService {
+    private struct Position {
+        let product: Product
+        let batch: Batch
+        let location: StorageLocation?
+        let quantity: Int
+        let daysLeft: Int
+        let lifeLeftPercent: Double
+    }
+
+    func calculate(on db: Database) async throws -> BusinessAnalyticsResponse {
+        let products = try await Product.query(on: db).all()
+        let batches = try await Batch.query(on: db).all()
+        let locations = try await StorageLocation.query(on: db).all()
+        let users = try await AppUser.query(on: db).all()
+        let movements = try await StockMovement.query(on: db).all()
+        let placements = try await BatchPlacement.query(on: db)
+            .filter(\.$quantity > 0)
+            .all()
+
+        let productsByID = index(products)
+        let batchesByID = index(batches)
+        let locationsByID = index(locations)
+        let usersByID = index(users)
+
+        let now = Date()
+        let calendar = Self.makeCalendar()
+        let today = calendar.startOfDay(for: now)
+
+        func daysLeft(_ date: Date) -> Int {
+            calendar.dateComponents(
+                [.day],
+                from: today,
+                to: calendar.startOfDay(for: date)
+            ).day ?? 0
+        }
+
+        func lifeLeft(_ batch: Batch) -> Double {
+            let total = batch.expiresAt.timeIntervalSince(batch.receivedAt)
+            guard total > 0 else { return 0 }
+            let left = batch.expiresAt.timeIntervalSince(now)
+            return min(100, max(0, left / total * 100))
+        }
+
+        func sum(_ items: [Position]) -> Int {
+            items.reduce(0) { $0 + $1.quantity }
+        }
+
+        // Позиции: партия в ячейке
+        var positions: [Position] = []
+        for placement in placements {
+            guard let batch = batchesByID[placement.$batch.id],
+                  let product = productsByID[batch.$product.id] else {
+                continue
+            }
+
+            positions.append(
+                Position(
+                    product: product,
+                    batch: batch,
+                    location: locationsByID[placement.$storageLocation.id],
+                    quantity: placement.quantity,
+                    daysLeft: daysLeft(batch.expiresAt),
+                    lifeLeftPercent: lifeLeft(batch)
+                )
+            )
+        }
+
+        let totalQty = sum(positions)
+        let expiredQty = sum(positions.filter { $0.daysLeft < 0 })
+        let atRiskQty = sum(positions.filter { $0.daysLeft >= 0 && $0.daysLeft <= 7 })
+
+        let lifeWeighted = positions.reduce(0.0) {
+            $0 + $1.lifeLeftPercent * Double($1.quantity)
+        }
+        let avgLife = totalQty > 0
+            ? Self.round1(lifeWeighted / Double(totalQty))
+            : 0
+
+        // Принято, но не размещено
+        var placedByBatch: [UUID: Int] = [:]
+        for placement in placements {
+            placedByBatch[placement.$batch.id, default: 0] += placement.quantity
+        }
+
+        var unplaced = 0
+        for batch in batches {
+            guard let id = batch.id else { continue }
+            unplaced += max(0, batch.remainingQuantity - (placedByBatch[id] ?? 0))
+        }
+
+        // Ячейки
+        let occupiedIDs = Set(placements.map { $0.$storageLocation.id })
+        let occupancy = Self.percent(occupiedIDs.count, of: locations.count)
+
+        // Движения за 30 дней
+        let from30 = calendar.date(byAdding: .day, value: -29, to: today) ?? today
+        let recent = movements.filter { $0.createdAt >= from30 }
+        let movedQty = recent.reduce(0) { $0 + $1.quantity }
+
+        // Корзины по сроку годности
+        let expiryLabels = [
+            "Просрочено", "до 7 дней", "8-30 дней", "31-90 дней", "более 90 дней"
+        ]
+
+        func expiryIndex(_ days: Int) -> Int {
+            switch days {
+            case ..<0: return 0
+            case 0...7: return 1
+            case 8...30: return 2
+            case 31...90: return 3
+            default: return 4
+            }
+        }
+
+        var expiryQty = Array(repeating: 0, count: expiryLabels.count)
+        var expiryPos = Array(repeating: 0, count: expiryLabels.count)
+        for position in positions {
+            let i = expiryIndex(position.daysLeft)
+            expiryQty[i] += position.quantity
+            expiryPos[i] += 1
+        }
+
+        let expiryBuckets = expiryLabels.indices.map { i in
+            BizBucket(
+                order: i,
+                label: expiryLabels[i],
+                quantity: expiryQty[i],
+                positions: expiryPos[i]
+            )
+        }
+
+        // Корзины по доле оставшегося срока
+        let lifeLabels = [
+            "Просрочено", "до 25% срока", "25-50% срока", "50-75% срока", "более 75% срока"
+        ]
+
+        func lifeIndex(_ position: Position) -> Int {
+            if position.daysLeft < 0 { return 0 }
+            if position.lifeLeftPercent < 25 { return 1 }
+            if position.lifeLeftPercent < 50 { return 2 }
+            if position.lifeLeftPercent < 75 { return 3 }
+            return 4
+        }
+
+        var lifeQty = Array(repeating: 0, count: lifeLabels.count)
+        var lifePos = Array(repeating: 0, count: lifeLabels.count)
+        for position in positions {
+            let i = lifeIndex(position)
+            lifeQty[i] += position.quantity
+            lifePos[i] += 1
+        }
+
+        let shelfLifeBuckets = lifeLabels.indices.map { i in
+            BizBucket(
+                order: i,
+                label: lifeLabels[i],
+                quantity: lifeQty[i],
+                positions: lifePos[i]
+            )
+        }
+
+        // Прогноз истечения на 8 недель
+        var weekQty = Array(repeating: 0, count: 8)
+        var weekPos = Array(repeating: 0, count: 8)
+        for position in positions where position.daysLeft >= 0 && position.daysLeft < 56 {
+            let week = position.daysLeft / 7
+            weekQty[week] += position.quantity
+            weekPos[week] += 1
+        }
+
+        let expiryTimeline = (0..<8).map { week in
+            BizWeek(
+                fromDay: week * 7,
+                toDay: week * 7 + 6,
+                quantity: weekQty[week],
+                positions: weekPos[week]
+            )
+        }
+
+        // Зоны склада
+        let zones: [BizZone] = Set(locations.map(\.zone)).sorted().map { zone in
+            let zoneLocations = locations.filter { $0.zone == zone }
+            let zonePositions = positions.filter { $0.location?.zone == zone }
+
+            var occupied = 0
+            for location in zoneLocations {
+                if let id = location.id, occupiedIDs.contains(id) {
+                    occupied += 1
+                }
+            }
+
+            return BizZone(
+                zone: zone,
+                quantity: sum(zonePositions),
+                locations: zoneLocations.count,
+                occupiedLocations: occupied,
+                expiredQuantity: sum(zonePositions.filter { $0.daysLeft < 0 }),
+                atRiskQuantity: sum(
+                    zonePositions.filter { $0.daysLeft >= 0 && $0.daysLeft <= 7 }
+                )
+            )
+        }
+
+        // ABC-анализ по размещённому остатку
+        var qtyByProduct: [UUID: Int] = [:]
+        for position in positions {
+            if let id = position.product.id {
+                qtyByProduct[id, default: 0] += position.quantity
+            }
+        }
+
+        var ranked: [(product: Product, quantity: Int)] = []
+        for (id, quantity) in qtyByProduct {
+            if let product = productsByID[id] {
+                ranked.append((product: product, quantity: quantity))
+            }
+        }
+        ranked.sort {
+            $0.quantity != $1.quantity
+                ? $0.quantity > $1.quantity
+                : $0.product.name < $1.product.name
+        }
+
+        var cumulative = 0
+        var abcAll: [BizABCItem] = []
+        for entry in ranked {
+            let before = totalQty > 0
+                ? Double(cumulative) / Double(totalQty) * 100
+                : 0
+            cumulative += entry.quantity
+
+            let abcClass = before < 80 ? "A" : (before < 95 ? "B" : "C")
+
+            abcAll.append(
+                BizABCItem(
+                    productName: entry.product.name,
+                    sku: entry.product.sku,
+                    quantity: entry.quantity,
+                    sharePercent: Self.percent(entry.quantity, of: totalQty),
+                    cumulativePercent: Self.percent(cumulative, of: totalQty),
+                    abcClass: abcClass
+                )
+            )
+        }
+
+        let abcSummary = ["A", "B", "C"].map { letter -> BizABCClass in
+            let items = abcAll.filter { $0.abcClass == letter }
+            let quantity = items.reduce(0) { $0 + $1.quantity }
+            return BizABCClass(
+                abcClass: letter,
+                products: items.count,
+                quantity: quantity,
+                sharePercent: Self.percent(quantity, of: totalQty)
+            )
+        }
+
+        // Товары с риском
+        var byProduct: [UUID: [Position]] = [:]
+        for position in positions {
+            if let id = position.product.id {
+                byProduct[id, default: []].append(position)
+            }
+        }
+
+        var risks: [BizProductRisk] = []
+        for items in byProduct.values {
+            guard let first = items.first else { continue }
+
+            let expired = sum(items.filter { $0.daysLeft < 0 })
+            let atRisk = sum(items.filter { $0.daysLeft >= 0 && $0.daysLeft <= 7 })
+            guard expired + atRisk > 0 else { continue }
+
+            risks.append(
+                BizProductRisk(
+                    productName: first.product.name,
+                    sku: first.product.sku,
+                    quantity: sum(items),
+                    batches: Set(items.compactMap { $0.batch.id }).count,
+                    expiredQuantity: expired,
+                    atRiskQuantity: atRisk,
+                    nearestDaysLeft: items.map(\.daysLeft).min()
+                )
+            )
+        }
+        risks.sort {
+            let left = $0.expiredQuantity + $0.atRiskQuantity
+            let right = $1.expiredQuantity + $1.atRiskQuantity
+            return left != right ? left > right : $0.productName < $1.productName
+        }
+        let productRisks = Array(risks.prefix(15))
+
+        // Динамика перемещений по дням
+        var perDay: [Date: (operations: Int, quantity: Int)] = [:]
+        for movement in recent {
+            let day = calendar.startOfDay(for: movement.createdAt)
+            var current = perDay[day] ?? (operations: 0, quantity: 0)
+            current.operations += 1
+            current.quantity += movement.quantity
+            perDay[day] = current
+        }
+
+        let movementsByDay = (0..<30).compactMap { offset -> BizDayStat? in
+            guard let raw = calendar.date(byAdding: .day, value: offset, to: from30) else {
+                return nil
+            }
+            let day = calendar.startOfDay(for: raw)
+            let value = perDay[day]
+            return BizDayStat(
+                date: day,
+                operations: value?.operations ?? 0,
+                quantity: value?.quantity ?? 0
+            )
+        }
+
+        // Активность пользователей
+        var userAgg: [String: (operations: Int, quantity: Int)] = [:]
+        for movement in recent {
+            let name = movement.$user.id.flatMap { usersByID[$0]?.email } ?? "Не указан"
+            var current = userAgg[name] ?? (operations: 0, quantity: 0)
+            current.operations += 1
+            current.quantity += movement.quantity
+            userAgg[name] = current
+        }
+
+        var topUsers = userAgg.map {
+            BizUserStat(
+                user: $0.key,
+                operations: $0.value.operations,
+                quantity: $0.value.quantity
+            )
+        }
+        topUsers.sort {
+            $0.operations != $1.operations
+                ? $0.operations > $1.operations
+                : $0.user < $1.user
+        }
+
+        // Самые частые маршруты
+        func code(_ id: UUID?) -> String {
+            guard let id, let location = locationsByID[id] else {
+                return "не указана"
+            }
+            return location.code
+        }
+
+        var routeAgg: [String: (operations: Int, quantity: Int)] = [:]
+        for movement in recent {
+            let route = "\(code(movement.$fromLocation.id)) → \(code(movement.$toLocation.id))"
+            var current = routeAgg[route] ?? (operations: 0, quantity: 0)
+            current.operations += 1
+            current.quantity += movement.quantity
+            routeAgg[route] = current
+        }
+
+        var topRoutes = routeAgg.map {
+            BizRouteStat(
+                route: $0.key,
+                operations: $0.value.operations,
+                quantity: $0.value.quantity
+            )
+        }
+        topRoutes.sort {
+            $0.operations != $1.operations
+                ? $0.operations > $1.operations
+                : $0.route < $1.route
+        }
+
+        // Рекомендации
+        var insights: [BizInsight] = []
+
+        if expiredQty > 0 {
+            insights.append(
+                BizInsight(
+                    level: "critical",
+                    text: "Просрочено \(expiredQty) шт. (\(Self.percent(expiredQty, of: totalQty))% размещённого остатка). Нужно списание или утилизация."
+                )
+            )
+        }
+
+        if atRiskQty > 0 {
+            insights.append(
+                BizInsight(
+                    level: "warning",
+                    text: "В ближайшие 7 дней истекает срок годности у \(atRiskQty) шт. Отгружайте их в первую очередь по правилу FEFO."
+                )
+            )
+        }
+
+        if unplaced > 0 {
+            insights.append(
+                BizInsight(
+                    level: "warning",
+                    text: "Принято, но не размещено по ячейкам: \(unplaced) шт. Такой товар не попадает в FEFO-очередь."
+                )
+            )
+        }
+
+        if !locations.isEmpty && occupancy >= 90 {
+            insights.append(
+                BizInsight(
+                    level: "warning",
+                    text: "Заполненность ячеек \(occupancy)%. Свободных мест почти не осталось."
+                )
+            )
+        }
+
+        if let classA = abcSummary.first(where: { $0.abcClass == "A" }), classA.products > 0 {
+            insights.append(
+                BizInsight(
+                    level: "info",
+                    text: "Класс A: \(classA.products) тов. формируют около 80% остатков. Держите их запас под особым контролем."
+                )
+            )
+        }
+
+        if recent.isEmpty {
+            insights.append(
+                BizInsight(
+                    level: "info",
+                    text: "За последние 30 дней перемещений не было."
+                )
+            )
+        }
+
+        if expiredQty == 0 && atRiskQty == 0 {
+            insights.insert(
+                BizInsight(
+                    level: "info",
+                    text: "Критичных рисков по срокам годности не выявлено."
+                ),
+                at: 0
+            )
+        }
+
+        return BusinessAnalyticsResponse(
+            generatedAt: now,
+            kpi: BizKPI(
+                totalQuantity: totalQty,
+                totalPositions: positions.count,
+                expiredQuantity: expiredQty,
+                atRiskQuantity: atRiskQty,
+                expiredSharePercent: Self.percent(expiredQty, of: totalQty),
+                atRiskSharePercent: Self.percent(atRiskQty, of: totalQty),
+                avgShelfLifeLeftPercent: avgLife,
+                unplacedQuantity: unplaced,
+                totalLocations: locations.count,
+                occupiedLocations: occupiedIDs.count,
+                occupancyPercent: occupancy,
+                movementsLast30Days: recent.count,
+                movedQuantityLast30Days: movedQty
+            ),
+            insights: insights,
+            expiryBuckets: expiryBuckets,
+            shelfLifeBuckets: shelfLifeBuckets,
+            expiryTimeline: expiryTimeline,
+            zones: zones,
+            abc: Array(abcAll.prefix(30)),
+            abcSummary: abcSummary,
+            productRisks: productRisks,
+            movementsByDay: movementsByDay,
+            topUsers: Array(topUsers.prefix(8)),
+            topRoutes: Array(topRoutes.prefix(8))
+        )
+    }
+
+    private func index<M: Model>(_ items: [M]) -> [UUID: M] where M.IDValue == UUID {
+        var result: [UUID: M] = [:]
+        for item in items {
+            if let id = item.id {
+                result[id] = item
+            }
+        }
+        return result
+    }
+
+    private static func makeCalendar() -> Calendar {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = .autoupdatingCurrent
+        return calendar
+    }
+
+    private static func percent(_ part: Int, of total: Int) -> Double {
+        guard total > 0 else { return 0 }
+        return (Double(part) / Double(total) * 1000).rounded() / 10
+    }
+
+    private static func round1(_ value: Double) -> Double {
+        (value * 10).rounded() / 10
+    }
+}
+
+==================================================
+ФАЙЛ: server/Sources/App/Services/FEFOService.swift
+==================================================
+import Fluent
+import Vapor
+
+struct FEFOService {
+    func calculate(on db: Database) async throws -> FEFOResponse {
+        let placements = try await BatchPlacement.query(on: db)
+            .filter(\.$quantity > 0)
+            .all()
+
+        let batches = try await Batch.query(on: db).all()
+        let products = try await Product.query(on: db).all()
+
+        let batchesByID = Dictionary(
+            uniqueKeysWithValues: batches.compactMap { batch in
+                batch.id.map { ($0, batch) }
+            }
+        )
+
+        let productsByID = Dictionary(
+            uniqueKeysWithValues: products.compactMap { product in
+                product.id.map { ($0, product) }
+            }
+        )
+
+        let now = Date()
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = .autoupdatingCurrent
+        let today = calendar.startOfDay(for: now)
+
+        var items: [FEFOItem] = []
+
+        for placement in placements {
+            let batchID = placement.$batch.id
+            let locationID = placement.$storageLocation.id
+
+            guard let batch = batchesByID[batchID] else {
+                continue
+            }
+
+            guard let product = productsByID[batch.$product.id],
+                  let productID = product.id else {
+                continue
+            }
+
+            let expirationDay = calendar.startOfDay(for: batch.expiresAt)
+            let daysUntilExpiration = calendar.dateComponents(
+                [.day],
+                from: today,
+                to: expirationDay
+            ).day ?? 0
+
+            items.append(
+                FEFOItem(
+                    batchID: batchID,
+                    batchNumber: batch.batchNumber,
+                    productID: productID,
+                    productName: product.name,
+                    sku: product.sku,
+                    storageLocationID: locationID,
+                    quantity: placement.quantity,
+                    expiresAt: batch.expiresAt,
+                    daysUntilExpiration: daysUntilExpiration,
+                    isExpired: expirationDay < today
+                )
+            )
+        }
+
+        items.sort {
+            let firstDay = calendar.startOfDay(for: $0.expiresAt)
+            let secondDay = calendar.startOfDay(for: $1.expiresAt)
+
+            if firstDay != secondDay {
+                return firstDay < secondDay
+            }
+
+            if $0.batchNumber != $1.batchNumber {
+                return $0.batchNumber < $1.batchNumber
+            }
+
+            return $0.storageLocationID.uuidString < $1.storageLocationID.uuidString
+        }
+
+        return FEFOResponse(
+            generatedAt: now,
+            totalPositions: items.count,
+            totalQuantity: items.reduce(0) { $0 + $1.quantity },
+            expiredPositions: items.filter(\.isExpired).count,
+            expiringWithinSevenDays: items.filter {
+                !$0.isExpired &&
+                $0.daysUntilExpiration >= 0 &&
+                $0.daysUntilExpiration <= 7
+            }.count,
+            items: items
+        )
+    }
+}
+
+==================================================
+ФАЙЛ: server/Sources/App/Services/ProductService.swift
+==================================================
+import Fluent
+import Vapor
+
+struct ProductService {
+    func all(on db: Database) async throws -> [Product] {
+        try await Product.query(on: db)
+            .sort(\.$name)
+            .all()
+    }
+
+    func create(name: String, sku: String, on db: Database) async throws -> Product {
+        let product = Product(name: name, sku: sku)
+        try await product.save(on: db)
+        return product
+    }
+
+    func find(id: UUID, on db: Database) async throws -> Product {
+        guard let product = try await Product.find(id, on: db) else {
+            throw Abort(.notFound, reason: "Product not found")
+        }
+        return product
+    }
+}
+
+==================================================
+ФАЙЛ: server/Sources/App/Services/StockMovementService.swift
+==================================================
+import Fluent
+import Vapor
+import SQLKit
+
+struct StockMovementService {
+    func all(on db: Database) async throws -> [StockMovement] {
+        try await StockMovement.query(on: db)
+            .sort(\.$createdAt, .descending)
+            .all()
+    }
+
+    func usersByID(on db: Database) async throws -> [UUID: AppUser] {
+        let users = try await AppUser.query(on: db).all()
+        var result: [UUID: AppUser] = [:]
+
+        for user in users {
+            if let id = user.id {
+                result[id] = user
+            }
+        }
+
+        return result
+    }
+
+    func create(
+        batchID: UUID,
+        fromLocationID: UUID,
+        toLocationID: UUID,
+        quantity: Int,
+        userID: UUID,
+        on db: Database
+    ) async throws -> StockMovement {
+        guard quantity > 0 else {
+            throw Abort(.badRequest, reason: "Quantity must be greater than zero")
+        }
+
+        guard fromLocationID != toLocationID else {
+            throw Abort(.badRequest, reason: "Source and destination must differ")
+        }
+
+        return try await db.transaction { database in
+            guard let sql = database as? any SQLDatabase else {
+                throw Abort(.internalServerError, reason: "SQL database is required")
+            }
+
+            _ = try await sql.raw("""
+                SELECT id FROM batches
+                WHERE id = \(bind: batchID)
+                FOR UPDATE
+                """).all()
+
+            guard try await Batch.find(batchID, on: database) != nil else {
+                throw Abort(.notFound, reason: "Batch not found")
+            }
+
+            guard try await StorageLocation.find(fromLocationID, on: database) != nil else {
+                throw Abort(.notFound, reason: "Source location not found")
+            }
+
+            guard try await StorageLocation.find(toLocationID, on: database) != nil else {
+                throw Abort(.notFound, reason: "Destination location not found")
+            }
+
+            guard let source = try await BatchPlacement.query(on: database)
+                .filter(\.$batch.$id == batchID)
+                .filter(\.$storageLocation.$id == fromLocationID)
+                .first()
+            else {
+                throw Abort(.conflict, reason: "Batch is not placed in the source location")
+            }
+
+            guard source.quantity >= quantity else {
+                throw Abort(
+                    .conflict,
+                    reason: "Not enough quantity in source location. Available: \(source.quantity)"
+                )
+            }
+
+            let destination = try await BatchPlacement.query(on: database)
+                .filter(\.$batch.$id == batchID)
+                .filter(\.$storageLocation.$id == toLocationID)
+                .first()
+
+            if let destination {
+                destination.quantity += quantity
+                try await destination.save(on: database)
+            } else {
+                let newPlacement = BatchPlacement(
+                    batchID: batchID,
+                    storageLocationID: toLocationID,
+                    quantity: quantity
+                )
+
+                try await newPlacement.save(on: database)
+            }
+
+            source.quantity -= quantity
+
+            if source.quantity == 0 {
+                try await source.delete(on: database)
+            } else {
+                try await source.save(on: database)
+            }
+
+            let record = StockMovement(
+                batchID: batchID,
+                userID: userID,
+                fromLocationID: fromLocationID,
+                toLocationID: toLocationID,
+                quantity: quantity,
+                operationType: "move"
+            )
+
+            try await record.save(on: database)
+            return record
+        }
+    }
+
+    func createShipment(
+        productID: UUID,
+        quantity: Int,
+        userID: UUID,
+        on db: Database
+    ) async throws -> [StockMovement] {
+        guard quantity > 0 else {
+            throw Abort(.badRequest, reason: "Quantity must be greater than zero")
+        }
+
+        return try await db.transaction { database in
+            guard let sql = database as? any SQLDatabase else {
+                throw Abort(.internalServerError, reason: "SQL database is required")
+            }
+
+            _ = try await sql.raw("""
+                SELECT id FROM batches
+                WHERE product_id = \(bind: productID)
+                ORDER BY id
+                FOR UPDATE
+                """).all()
+
+            guard try await Product.find(productID, on: database) != nil else {
+                throw Abort(.notFound, reason: "Product not found")
+            }
+
+            let batches = try await Batch.query(on: database)
+                .filter(\.$product.$id == productID)
+                .all()
+
+            let placements = try await BatchPlacement.query(on: database)
+                .filter(\.$quantity > 0)
+                .all()
+
+            let placementsByBatch = Dictionary(
+                grouping: placements,
+                by: { $0.$batch.id }
+            )
+
+            let now = Date()
+            var calendar = Calendar(identifier: .gregorian)
+            calendar.timeZone = .autoupdatingCurrent
+            let today = calendar.startOfDay(for: now)
+
+            let eligibleBatches = batches
+                .filter {
+                    calendar.startOfDay(for: $0.expiresAt) >= today &&
+                    $0.remainingQuantity > 0
+                }
+                .sorted {
+                    if $0.expiresAt != $1.expiresAt {
+                        return $0.expiresAt < $1.expiresAt
+                    }
+                    return $0.batchNumber < $1.batchNumber
+                }
+
+            var remainingToShip = quantity
+            var picks: [(batch: Batch, placement: BatchPlacement, quantity: Int)] = []
+
+            for batch in eligibleBatches {
+                guard let batchID = batch.id else { continue }
+
+                let batchPlacements = (placementsByBatch[batchID] ?? [])
+                    .sorted {
+                        $0.$storageLocation.id.uuidString <
+                        $1.$storageLocation.id.uuidString
+                    }
+
+                let placedQuantity = batchPlacements.reduce(0) {
+                    $0 + $1.quantity
+                }
+
+                var availableInBatch = min(
+                    batch.remainingQuantity,
+                    placedQuantity
+                )
+
+                for placement in batchPlacements where remainingToShip > 0 {
+                    guard availableInBatch > 0 else { break }
+
+                    let picked = min(
+                        placement.quantity,
+                        min(availableInBatch, remainingToShip)
+                    )
+
+                    guard picked > 0 else { continue }
+
+                    picks.append(
+                        (batch: batch, placement: placement, quantity: picked)
+                    )
+
+                    availableInBatch -= picked
+                    remainingToShip -= picked
+                }
+
+                if remainingToShip == 0 {
+                    break
+                }
+            }
+
+            guard remainingToShip == 0 else {
+                let available = quantity - remainingToShip
+                throw Abort(
+                    .conflict,
+                    reason: "Not enough available non-expired stock. Available: \(available)"
+                )
+            }
+
+            var shippedByBatch: [UUID: Int] = [:]
+
+            for pick in picks {
+                guard let batchID = pick.batch.id else {
+                    throw Abort(.internalServerError, reason: "Batch ID is missing")
+                }
+
+                shippedByBatch[batchID, default: 0] += pick.quantity
+
+                pick.placement.quantity -= pick.quantity
+
+                if pick.placement.quantity == 0 {
+                    try await pick.placement.delete(on: database)
+                } else {
+                    try await pick.placement.save(on: database)
+                }
+            }
+
+            for batch in eligibleBatches {
+                guard let batchID = batch.id,
+                      let shipped = shippedByBatch[batchID] else {
+                    continue
+                }
+
+                guard batch.remainingQuantity >= shipped else {
+                    throw Abort(.conflict, reason: "Batch balance changed")
+                }
+
+                batch.remainingQuantity -= shipped
+                try await batch.save(on: database)
+            }
+
+            var records: [StockMovement] = []
+
+            for pick in picks {
+                let record = StockMovement(
+                    batchID: pick.batch.id!,
+                    userID: userID,
+                    fromLocationID: pick.placement.$storageLocation.id,
+                    toLocationID: nil,
+                    quantity: pick.quantity,
+                    operationType: "shipment"
+                )
+
+                try await record.save(on: database)
+                records.append(record)
+            }
+
+            return records
+        }
+    }
+
+    func createWriteOff(
+        batchID: UUID,
+        storageLocationID: UUID,
+        quantity: Int,
+        reason: String,
+        userID: UUID,
+        on db: Database
+    ) async throws -> StockMovement {
+        guard quantity > 0 else {
+            throw Abort(.badRequest, reason: "Quantity must be greater than zero")
+        }
+
+        let normalizedReason = reason.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !normalizedReason.isEmpty else {
+            throw Abort(.badRequest, reason: "Write-off reason is required")
+        }
+
+        guard normalizedReason.count <= 500 else {
+            throw Abort(.badRequest, reason: "Write-off reason is too long")
+        }
+
+        return try await db.transaction { database in
+            guard let sql = database as? any SQLDatabase else {
+                throw Abort(.internalServerError, reason: "SQL database is required")
+            }
+
+            _ = try await sql.raw("""
+                SELECT id FROM batches
+                WHERE id = \(bind: batchID)
+                FOR UPDATE
+                """).all()
+
+            guard let batch = try await Batch.find(batchID, on: database) else {
+                throw Abort(.notFound, reason: "Batch not found")
+            }
+
+            guard try await StorageLocation.find(storageLocationID, on: database) != nil else {
+                throw Abort(.notFound, reason: "Storage location not found")
+            }
+
+            guard let placement = try await BatchPlacement.query(on: database)
+                .filter(\.$batch.$id == batchID)
+                .filter(\.$storageLocation.$id == storageLocationID)
+                .first()
+            else {
+                throw Abort(.conflict, reason: "Batch is not placed in this location")
+            }
+
+            guard placement.quantity >= quantity else {
+                throw Abort(
+                    .conflict,
+                    reason: "Not enough quantity in location. Available: \(placement.quantity)"
+                )
+            }
+
+            guard batch.remainingQuantity >= quantity else {
+                throw Abort(
+                    .conflict,
+                    reason: "Not enough remaining quantity in batch. Available: \(batch.remainingQuantity)"
+                )
+            }
+
+            placement.quantity -= quantity
+            if placement.quantity == 0 {
+                try await placement.delete(on: database)
+            } else {
+                try await placement.save(on: database)
+            }
+
+            batch.remainingQuantity -= quantity
+            try await batch.save(on: database)
+
+            let record = StockMovement(
+                batchID: batchID,
+                userID: userID,
+                fromLocationID: storageLocationID,
+                toLocationID: nil,
+                quantity: quantity,
+                operationType: "write_off",
+                reason: normalizedReason
+            )
+
+            try await record.save(on: database)
+            return record
+        }
+    }
+
+}
+
+==================================================
+ФАЙЛ: server/Sources/App/Services/StorageLocationService.swift
+==================================================
+import Fluent
+import Vapor
+
+struct StorageLocationService {
+    func all(on db: Database) async throws -> [StorageLocation] {
+        try await StorageLocation.query(on: db)
+            .sort(\.$code, .ascending)
+            .all()
+    }
+
+    func create(
+        warehouseID: UUID,
+        code: String,
+        zone: String,
+        details: String,
+        on db: Database
+    ) async throws -> StorageLocation {
+        let code = code.trimmingCharacters(in: .whitespacesAndNewlines)
+        let zone = zone.trimmingCharacters(in: .whitespacesAndNewlines)
+        let details = details.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        guard !code.isEmpty, !zone.isEmpty, !details.isEmpty else {
+            throw Abort(.badRequest, reason: "Code, zone and details are required")
+        }
+
+        guard try await Warehouse.find(warehouseID, on: db) != nil else {
+            throw Abort(.notFound, reason: "Warehouse not found")
+        }
+
+        let existing = try await StorageLocation.query(on: db)
+            .filter(\.$warehouse.$id == warehouseID)
+            .filter(\.$code == code)
+            .first()
+
+        guard existing == nil else {
+            throw Abort(.conflict, reason: "Location code already exists in this warehouse")
+        }
+
+        let location = StorageLocation(
+            warehouseID: warehouseID,
+            code: code,
+            zone: zone,
+            details: details
+        )
+
+        try await location.save(on: db)
+        return location
+    }
+}
+
+==================================================
+ФАЙЛ: server/Sources/App/Services/WarehouseService.swift
+==================================================
+import Fluent
+import Vapor
+
+struct WarehouseService {
+    func all(on db: Database) async throws -> [Warehouse] {
+        try await Warehouse.query(on: db)
+            .sort(\.$name, .ascending)
+            .all()
+    }
+
+    func create(
+        code: String,
+        name: String,
+        address: String,
+        on db: Database
+    ) async throws -> Warehouse {
+        let code = code.trimmingCharacters(in: .whitespacesAndNewlines)
+        let name = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        let address = address.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        guard !code.isEmpty, !name.isEmpty, !address.isEmpty else {
+            throw Abort(.badRequest, reason: "Code, name and address are required")
+        }
+
+        let existing = try await Warehouse.query(on: db)
+            .filter(\.$code == code)
+            .first()
+
+        guard existing == nil else {
+            throw Abort(.conflict, reason: "Warehouse code already exists")
+        }
+
+        let warehouse = Warehouse(
+            code: code,
+            name: name,
+            address: address
+        )
+
+        try await warehouse.save(on: db)
+        return warehouse
+    }
+}
