@@ -19,6 +19,9 @@ final class StockMovement: Model, Content, @unchecked Sendable {
     @OptionalParent(key: "to_location_id")
     var toLocation: StorageLocation?
 
+    @OptionalParent(key: "customer_id")
+    var customer: Customer?
+
     @Field(key: "quantity")
     var quantity: Int
 
@@ -42,13 +45,15 @@ final class StockMovement: Model, Content, @unchecked Sendable {
         quantity: Int,
         operationType: String,
         reason: String? = nil,
-        createdAt: Date = Date()
+        createdAt: Date = Date(),
+        customerID: UUID? = nil
     ) {
         self.id = id
         self.$batch.id = batchID
         self.$user.id = userID
         self.$fromLocation.id = fromLocationID
         self.$toLocation.id = toLocationID
+        self.$customer.id = customerID
         self.quantity = quantity
         self.operationType = operationType
         self.reason = reason

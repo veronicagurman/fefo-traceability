@@ -6,6 +6,7 @@ final class Batch: Model, Content, @unchecked Sendable {
 
     @ID(key: .id) var id: UUID?
     @Parent(key: "product_id") var product: Product
+    @OptionalParent(key: "supplier_id") var supplier: Supplier?
     @Field(key: "batch_number") var batchNumber: String
     @Field(key: "quantity") var quantity: Int
     @Field(key: "remaining_quantity") var remainingQuantity: Int
@@ -20,10 +21,12 @@ final class Batch: Model, Content, @unchecked Sendable {
         batchNumber: String,
         quantity: Int,
         receivedAt: Date,
-        expiresAt: Date
+        expiresAt: Date,
+        supplierID: UUID? = nil
     ) {
         self.id = id
         self.$product.id = productID
+        self.$supplier.id = supplierID
         self.batchNumber = batchNumber
         self.quantity = quantity
         self.remainingQuantity = quantity

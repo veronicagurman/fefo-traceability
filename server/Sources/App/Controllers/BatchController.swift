@@ -6,11 +6,13 @@ struct CreateBatchRequest: Content {
     let quantity: Int
     let receivedAt: Date
     let expiresAt: Date
+    let supplierID: UUID?
 }
 
 struct BatchResponse: Content {
     let id: UUID
     let productID: UUID
+    let supplierID: UUID?
     let batchNumber: String
     let quantity: Int
     let receivedAt: Date
@@ -23,6 +25,7 @@ struct BatchResponse: Content {
 
         self.id = id
         self.productID = batch.$product.id
+        self.supplierID = batch.$supplier.id
         self.batchNumber = batch.batchNumber
         self.quantity = batch.quantity
         self.receivedAt = batch.receivedAt
@@ -47,10 +50,11 @@ struct BatchController {
             quantity: input.quantity,
             receivedAt: input.receivedAt,
             expiresAt: input.expiresAt,
+            supplierID: input.supplierID,
             on: req.db
         )
 
-        let response = try BatchResponse(batch: batch)
-        return try await response.encodeResponse(status: .created, for: req)
+        return try await BatchResponse(batch: batch)
+            .encodeResponse(status: .created, for: req)
     }
 }

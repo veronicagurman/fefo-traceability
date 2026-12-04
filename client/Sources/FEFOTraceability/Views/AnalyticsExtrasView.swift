@@ -6,6 +6,7 @@ import UniformTypeIdentifiers
 struct AnalyticsExtrasView: View {
     @EnvironmentObject private var api: APIService
     @StateObject private var viewModel: AnalyticsExtrasViewModel
+    @State private var showAllMovements = false
 
     init(api: APIService, repository: any FEFORepository) {
         _viewModel = StateObject(
@@ -218,15 +219,61 @@ struct AnalyticsExtrasView: View {
                 Text("Записи о перемещениях отсутствуют.")
                     .foregroundStyle(.secondary)
             } else {
-                ForEach(viewModel.recentMovements) { movement in
-                    VStack(alignment: .leading, spacing: 5) {
-                        let batchNumber = api.fefo?.items.first(where: {
-                            $0.batchID == movement.batchID
-                        })?.batchNumber ?? movement.batchID.uuidString
+                let movements = viewModel.recentMovements
+                let displayedMovements = showAllMovements
+                    ? movements
+                    : Array(movements.prefix(3))
 
+                ForEach(displayedMovements) { movement in
+                    let batchNumber = api.fefo?.items.first(where: {
+                        $0.batchID == movement.batchID
+                    })?.batchNumber ?? movement.batchID.uuidString
+
+                    DisclosureGroup {
+                        VStack(alignment: .leading, spacing: 8) {
+                            Text("Партия: \(batchNumber)")
+                            Text("Количество: \(movement.quantity) шт.")
+                            Text("Тип операции: \(operationTitle(movement.operationType))")
+                            Text("Пользователь: \(movement.userEmail ?? "Не указан")")
+
+                            if movement.operationType == "write_off" {
+                                Text("Списано из: \(viewModel.locationName(movement.fromLocationID))")
+                            } else {
+                                Text("Откуда: \(viewModel.locationName(movement.fromLocationID))")
+                                Text("Куда: \(viewModel.locationName(movement.toLocationID))")
+                            }
+
+                            if let reason = movement.reason {
+                                Text("Причина: \(reason)")
+                            }
+
+                            Text(
+                                "Дата: \(movement.createdAt.formatted(date: .long, time: .shortened))"
+                            )
+                            .foregroundStyle(.secondary)
+                        }
+                        .font(.subheadline)
+                        .padding(.top, 8)
+                        .textSelection(.enabled)
+                    } label: {
                         HStack {
-                            Text("\(movement.quantity) шт.")
-                                .font(.headline)
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text("\(movement.quantity) шт.")
+                                    .font(.headline)
+
+                                Text("Партия: \(batchNumber)")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+
+                                Text(
+                                    movement.createdAt.formatted(
+                                        date: .abbreviated,
+                                        time: .shortened
+                                    )
+                                )
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                            }
 
                             Spacer()
 
@@ -237,49 +284,47 @@ struct AnalyticsExtrasView: View {
                                 .background(.blue.opacity(0.12))
                                 .clipShape(Capsule())
                         }
-
-                        Text("Партия: \(batchNumber)")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                            .textSelection(.enabled)
-
-                        Text("Пользователь: \(movement.userEmail ?? "Не указан")")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                            .textSelection(.enabled)
-
-                        if movement.operationType == "write_off" {
-                            Text("Списано из: \(viewModel.locationName(movement.fromLocationID))")
-                                .font(.subheadline)
-                        } else {
-                            Text(
-                                "\(viewModel.locationName(movement.fromLocationID)) → "
-                                    + "\(viewModel.locationName(movement.toLocationID))"
-                            )
-                            .font(.subheadline)
-                        }
-
-                        if let reason = movement.reason {
-                            Text("Причина: \(reason)")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                        }
-
-                        Text(
-                            movement.createdAt.formatted(
-                                date: .abbreviated,
-                                time: .shortened
-                            )
-                        )
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
                     }
                     .padding(12)
-                    .frame(maxWidth: .infinity, alignment: .leading)
                     .background(.quaternary.opacity(0.35))
                     .clipShape(RoundedRectangle(cornerRadius: 10))
                 }
+
+                if movements.count > 3 {
+                    Button {
+                        withAnimation {
+                            showAllMovements.toggle()
+                        }
+                    } label: {
+                        HStack {
+                            Text(
+                                showAllMovements
+                                    ? "Свернуть список"
+                                    : "Показать все операции (\(movements.count))"
+                            )
+
+                            Spacer()
+
+                            Image(
+                                systemName: showAllMovements
+                                    ? "chevron.up"
+                                    : "chevron.down"
+                            )
+                        }
+                    }
+                    .buttonStyle(.bordered)
+                }
             }
+
+            Button {
+                exportMovementsPDF()
+            } label: {
+                Label(
+                    "Экспортировать операции в PDF",
+                    systemImage: "doc.richtext"
+                )
+            }
+            .buttonStyle(.borderedProminent)
         }
         .padding(16)
         .background(.background)
@@ -375,6 +420,165 @@ struct AnalyticsExtrasView: View {
         .padding(16)
         .background(.background)
         .clipShape(RoundedRectangle(cornerRadius: 14))
+    }
+
+    private func exportMovementsPDF() {
+        let panel = NSSavePanel()
+        panel.title = "Экспорт складских операций"
+        panel.nameFieldStringValue = "warehouse_operations.pdf"
+        panel.allowedContentTypes = [.pdf]
+        panel.canCreateDirectories = true
+
+        guard panel.runModal() == .OK, let url = panel.url else {
+            return
+        }
+
+        let pageSize = CGSize(width: 595, height: 842)
+        var mediaBox = CGRect(origin: .zero, size: pageSize)
+
+        guard let context = CGContext(
+            url as CFURL,
+            mediaBox: &mediaBox,
+            nil
+        ) else {
+            viewModel.exportFailed(
+                error: NSError(
+                    domain: "PDFExport",
+                    code: 1,
+                    userInfo: [
+                        NSLocalizedDescriptionKey: "Не удалось создать PDF-файл."
+                    ]
+                )
+            )
+            return
+        }
+
+        let margin: CGFloat = 40
+        let contentWidth = pageSize.width - margin * 2
+        var currentY: CGFloat = 0
+
+        let titleAttributes: [NSAttributedString.Key: Any] = [
+            .font: NSFont.boldSystemFont(ofSize: 18),
+            .foregroundColor: NSColor.black
+        ]
+
+        let bodyAttributes: [NSAttributedString.Key: Any] = [
+            .font: NSFont.systemFont(ofSize: 10),
+            .foregroundColor: NSColor.black
+        ]
+
+        let dateFormatter = DateFormatter()
+        dateFormatter.dateStyle = .long
+        dateFormatter.timeStyle = .short
+
+        func beginPage() {
+            context.beginPDFPage(nil)
+
+            let graphicsContext = NSGraphicsContext(
+                cgContext: context,
+                flipped: false
+            )
+
+            NSGraphicsContext.saveGraphicsState()
+            NSGraphicsContext.current = graphicsContext
+
+            let title = NSAttributedString(
+                string: "История складских операций",
+                attributes: titleAttributes
+            )
+
+            let titleHeight: CGFloat = 30
+
+            title.draw(
+                in: CGRect(
+                    x: margin,
+                    y: pageSize.height - margin - titleHeight,
+                    width: contentWidth,
+                    height: titleHeight
+                )
+            )
+
+            currentY = margin + 45
+        }
+
+        func endPage() {
+            NSGraphicsContext.restoreGraphicsState()
+            context.endPDFPage()
+        }
+
+        beginPage()
+
+        for (index, movement) in viewModel.recentMovements.enumerated() {
+            let batchNumber = api.fefo?.items.first(where: {
+                $0.batchID == movement.batchID
+            })?.batchNumber ?? movement.batchID.uuidString
+
+            var details = [
+                "Операция №\(index + 1)",
+                "Тип: \(operationTitle(movement.operationType))",
+                "Партия: \(batchNumber)",
+                "Количество: \(movement.quantity) шт.",
+                "Пользователь: \(movement.userEmail ?? "Не указан")"
+            ]
+
+            if movement.operationType == "write_off" {
+                details.append(
+                    "Списано из: \(viewModel.locationName(movement.fromLocationID))"
+                )
+            } else {
+                details.append(
+                    "Откуда: \(viewModel.locationName(movement.fromLocationID))"
+                )
+
+                details.append(
+                    "Куда: \(viewModel.locationName(movement.toLocationID))"
+                )
+            }
+
+            if let reason = movement.reason {
+                details.append("Причина: \(reason)")
+            }
+
+            details.append(
+                "Дата: \(dateFormatter.string(from: movement.createdAt))"
+            )
+
+            let attributedText = NSAttributedString(
+                string: details.joined(separator: "\n"),
+                attributes: bodyAttributes
+            )
+
+            let textHeight = attributedText.boundingRect(
+                with: NSSize(
+                    width: contentWidth,
+                    height: .greatestFiniteMagnitude
+                ),
+                options: [.usesLineFragmentOrigin, .usesFontLeading]
+            ).height
+
+            let blockHeight = textHeight + 20
+
+            if currentY + blockHeight > pageSize.height - margin {
+                endPage()
+                beginPage()
+            }
+
+            attributedText.draw(
+                in: CGRect(
+                    x: margin,
+                    y: pageSize.height - currentY - textHeight,
+                    width: contentWidth,
+                    height: textHeight + 5
+                )
+            )
+
+            currentY += blockHeight
+        }
+
+        endPage()
+        context.closePDF()
+
+        viewModel.exportSucceeded(fileName: url.lastPathComponent)
     }
 
     private func operationTitle(_ operationType: String) -> String {

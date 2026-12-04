@@ -170,6 +170,42 @@ func routes(_ app: Application) throws {
     )
     
 
+    let supplierController = SupplierController()
+    let customerController = CustomerController()
+
+    let referenceReaders = authenticated.grouped(
+        RoleMiddleware(allowedRoles: allRoles)
+    )
+    referenceReaders.get("api", "suppliers", use: supplierController.index)
+    referenceReaders.get("api", "customers", use: customerController.index)
+
+    let supplierWriters = authenticated.grouped(
+        RoleMiddleware(allowedRoles: [
+            AppUserRole.admin.rawValue,
+            AppUserRole.warehouseManager.rawValue
+        ])
+    )
+    supplierWriters.post("api", "suppliers", use: supplierController.create)
+
+    let customerWriters = authenticated.grouped(
+        RoleMiddleware(allowedRoles: [
+            AppUserRole.admin.rawValue,
+            AppUserRole.warehouseManager.rawValue,
+            AppUserRole.salesManager.rawValue
+        ])
+    )
+    customerWriters.post("api", "customers", use: customerController.create)
+
+    let traceability = TraceabilityController()
+    batchReaders.get(
+        "api", "batches", ":id", "history",
+        use: traceability.batchHistory
+    )
+    referenceReaders.get(
+        "api", "customers", ":id", "traceability",
+        use: traceability.customerHistory
+    )
+
     let fefo = FEFOController()
     let fefoReaders = authenticated.grouped(
         RoleMiddleware(allowedRoles: allRoles)

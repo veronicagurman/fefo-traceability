@@ -103,17 +103,13 @@ struct ContentView: View {
             .padding()
 
             Picker("Раздел", selection: $viewModel.selectedTab) {
-                Text("Аналитика").tag(0)
+                Text("Бизнес-аналитика").tag(0)
                 Text("Приоритет FEFO").tag(1)
+                Text("Прослеживаемость").tag(4)
 
                 if api.userRole != "sales_manager" {
                     Text("Склад и отчёты").tag(2)
-                }
-
-                Text("Бизнес-аналитика").tag(3)
-
-                if api.userRole != "sales_manager" {
-                    Text("Складские операции").tag(4)
+                    Text("Складские операции").tag(3)
                 }
             }
             .pickerStyle(.segmented)
@@ -134,15 +130,17 @@ struct ContentView: View {
             } else {
                 Group {
                     if viewModel.selectedTab == 0 {
-                        dashboard
+                        BusinessAnalyticsView(repository: repository)
                     } else if viewModel.selectedTab == 1 {
                         fefoList
-                    } else if viewModel.selectedTab == 2 {
+                    } else if viewModel.selectedTab == 2 && api.userRole != "sales_manager" {
                         AnalyticsExtrasView(api: api, repository: repository)
-                    } else if viewModel.selectedTab == 3 {
-                        BusinessAnalyticsView(repository: repository)
-                    } else {
+                    } else if viewModel.selectedTab == 3 && api.userRole != "sales_manager" {
                         WarehouseOperationsView()
+                    } else if viewModel.selectedTab == 4 {
+                        TraceabilityView()
+                    } else {
+                        BusinessAnalyticsView(repository: repository)
                     }
                 }
             }
@@ -186,6 +184,7 @@ struct ContentView: View {
                     expiryChart(response)
                     stockByProductChart(response)
                     expiryDateChart(response)
+
                     sectionTitle(
                         "Позиции с ближайшими сроками",
                         subtitle: "Первые пять строк в порядке FEFO"
@@ -227,7 +226,7 @@ struct ContentView: View {
                 Chart(data) { item in
                     SectorMark(
                         angle: .value("Позиций", item.count),
-                        innerRadius: .ratio(0.58),
+                        innerRadius: .ratio(0.58)
                     )
                     .foregroundStyle(by: .value("Категория", item.name))
                     .annotation(position: .overlay) {

@@ -119,6 +119,7 @@ struct StockMovementService {
     func createShipment(
         productID: UUID,
         quantity: Int,
+        customerID: UUID?,
         userID: UUID,
         on db: Database
     ) async throws -> [StockMovement] {
@@ -140,6 +141,12 @@ struct StockMovementService {
 
             guard try await Product.find(productID, on: database) != nil else {
                 throw Abort(.notFound, reason: "Product not found")
+            }
+
+            if let customerID {
+                guard try await Customer.find(customerID, on: database) != nil else {
+                    throw Abort(.notFound, reason: "Customer not found")
+                }
             }
 
             let batches = try await Batch.query(on: database)
@@ -265,7 +272,8 @@ struct StockMovementService {
                     fromLocationID: pick.placement.$storageLocation.id,
                     toLocationID: nil,
                     quantity: pick.quantity,
-                    operationType: "shipment"
+                    operationType: "shipment",
+                    customerID: customerID
                 )
 
                 try await record.save(on: database)

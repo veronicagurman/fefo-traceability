@@ -32,6 +32,9 @@ func configure(_ app: Application) throws {
 
     app.migrations.add(CreateProduct())
     app.migrations.add(CreateBatch())
+    app.migrations.add(CreateSupplier())
+    app.migrations.add(CreateCustomer())
+    app.migrations.add(AddSupplierToBatch())
     app.migrations.add(AddRemainingQuantityToBatch())
     app.migrations.add(CreateAppUser())
     app.migrations.add(CreateAuthToken())
@@ -39,6 +42,7 @@ func configure(_ app: Application) throws {
     app.migrations.add(CreateStorageLocation())
     app.migrations.add(CreateBatchPlacement())
     app.migrations.add(CreateStockMovement())
+    app.migrations.add(AddCustomerToStockMovement())
     app.migrations.add(AddUserToStockMovement())
     app.migrations.add(AddReasonToStockMovement())
 
